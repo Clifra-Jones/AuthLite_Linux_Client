@@ -1,0 +1,234 @@
+#!/bin/bash
+# run-as-admin - Run any command as a specified user with MFA
+# Usage: 
+#   run-as-admin [username] <command> [args...]
+#   run-as-admin jsmith terminal        # Opens terminal as jsmith
+#   run-as-admin dbeaver                # Prompts for username, launches DBeaver
+#   run-as-admin jsmith pwsh            # Starts PowerShell as jsmith
+
+set -euo pipefail
+
+# Debug mode - set DEBUG=1 to see detailed output
+DEBUG="${DEBUG:-0}"
+
+# Check if expect is installed
+if ! command -v expect &> /dev/null; then
+    echo "Error: 'expect' is not installed."
+    echo "Install with: sudo apt-get install expect"
+    exit 1
+fi
+
+# Parse arguments to determine if first arg is a username
+# If it looks like a command (has / or is in PATH), treat it as command
+# Otherwise, treat it as username
+if [ $# -eq 0 ]; then
+    # No arguments - will prompt for username and open shell
+    TARGET_USER=""
+    COMMAND=""
+elif command -v "$1" &> /dev/null || [[ "$1" == *"/"* ]] || [ "$1" = "terminal" ]; then
+    # First arg is a command
+    TARGET_USER=""
+    
+    # Special handling for interactive shells - don't use -c flag
+    if [ "$1" = "bash" ] || [ "$1" = "sh" ] || [ "$1" = "zsh" ] || [ "$1" = "fish" ]; then
+        COMMAND=""
+    elif [ "${1:-}" = "terminal" ]; then
+        # Detect which terminal emulator is available
+        if command -v gnome-terminal &> /dev/null; then
+            TERMINAL_CMD="gnome-terminal"
+        elif command -v konsole &> /dev/null; then
+            TERMINAL_CMD="konsole"
+        elif command -v xfce4-terminal &> /dev/null; then
+            TERMINAL_CMD="xfce4-terminal"
+        elif command -v xterm &> /dev/null; then
+            TERMINAL_CMD="xterm"
+        else
+            echo "Error: No terminal emulator found"
+            exit 1
+        fi
+        COMMAND="$TERMINAL_CMD"
+    else
+        COMMAND="$*"
+    fi
+else
+    # First arg is username
+    TARGET_USER="$1"
+    shift
+    
+    if [ $# -eq 0 ]; then
+        # No command given after username
+        COMMAND=""
+    elif [ "${1:-}" = "bash" ] || [ "${1:-}" = "sh" ] || [ "${1:-}" = "zsh" ] || [ "${1:-}" = "fish" ]; then
+        # Interactive shell requested - don't use -c flag
+        COMMAND=""
+    elif [ "${1:-}" = "terminal" ]; then
+        # Special handling for opening a terminal
+        if command -v gnome-terminal &> /dev/null; then
+            TERMINAL_CMD="gnome-terminal"
+        elif command -v konsole &> /dev/null; then
+            TERMINAL_CMD="konsole"
+        elif command -v xfce4-terminal &> /dev/null; then
+            TERMINAL_CMD="xfce4-terminal"
+        elif command -v xterm &> /dev/null; then
+            TERMINAL_CMD="xterm"
+        else
+            echo "Error: No terminal emulator found"
+            exit 1
+        fi
+        COMMAND="$TERMINAL_CMD"
+    else
+        # Use whatever command was provided
+        COMMAND="$*"
+    fi
+fi
+
+# Prompt for username if not provided
+if [ -z "$TARGET_USER" ]; then
+    echo -n "Username: "
+    read -r TARGET_USER
+    if [ -z "$TARGET_USER" ]; then
+        echo "Error: No username entered"
+        exit 1
+    fi
+fi
+
+# Get password (hidden)
+echo -n "Password: "
+read -s PASSWORD
+echo ""
+if [ -z "$PASSWORD" ]; then
+    echo "Error: No password entered"
+    exit 1
+fi
+
+# Get OTP (visible)
+echo -n "OTP: "
+read -r OTP
+
+# Validate OTP
+if ! [[ "$OTP" =~ ^[0-9]{6}$ ]]; then
+    echo "Error: OTP must be exactly 6 digits"
+    exit 1
+fi
+
+# Combine credentials
+FULL_CRED="${PASSWORD}-${OTP}"
+
+# Debug output
+if [ "$DEBUG" = "1" ]; then
+    echo "[DEBUG] Target User: $TARGET_USER"
+    echo "[DEBUG] Password Length: ${#PASSWORD}"
+    echo "[DEBUG] OTP: $OTP"
+    echo "[DEBUG] Full Credential Length: ${#FULL_CRED}"
+    echo "[DEBUG] Command: ${COMMAND:-<interactive shell>}"
+fi
+
+# Create expect script
+if [ -z "$COMMAND" ]; then
+    # Interactive shell
+    # CRITICAL: Don't use log_user 0 - it breaks authentication!
+    expect -c "
+        set timeout 30
+        
+        if {$DEBUG == 1} {
+            puts stderr \"[clock format [clock seconds] -format %H:%M:%S] Starting spawn\"
+        }
+        
+        spawn su - $TARGET_USER
+        
+        if {$DEBUG == 1} {
+            puts stderr \"[clock format [clock seconds] -format %H:%M:%S] Waiting for password prompt\"
+        }
+        
+        # Wait for password prompt - use simpler, more robust pattern
+        expect {
+            \"assword:\" {
+                if {$DEBUG == 1} {
+                    puts stderr \"[clock format [clock seconds] -format %H:%M:%S] Password prompt matched\"
+                }
+            }
+            timeout {
+                puts stderr \"ERROR: Timeout waiting for password prompt\"
+                exit 1
+            }
+            eof {
+                puts stderr \"ERROR: Unexpected EOF\"
+                exit 1
+            }
+        }
+        
+        if {$DEBUG == 1} {
+            puts stderr \"[clock format [clock seconds] -format %H:%M:%S] Sending credentials\"
+        }
+        
+        # Send credentials (password-OTP)
+        send \"$FULL_CRED\r\"
+        
+        if {$DEBUG == 1} {
+            puts stderr \"[clock format [clock seconds] -format %H:%M:%S] Waiting for shell/transferring control\"
+        }
+        
+        # Hand control to user
+        interact
+        
+        if {$DEBUG == 1} {
+            puts stderr \"[clock format [clock seconds] -format %H:%M:%S] Session ended\"
+        }
+    "
+else
+    # Run specific command
+    expect -c "
+        set timeout 30
+        
+        spawn su - $TARGET_USER -c {$COMMAND}
+        
+        # Wait for password prompt - use simpler pattern
+        expect {
+            \"assword:\" {
+                # Matched
+            }
+            timeout {
+                puts stderr \"ERROR: Timeout waiting for password prompt\"
+                exit 1
+            }
+            eof {
+                puts stderr \"ERROR: Unexpected EOF\"
+                exit 1
+            }
+        }
+        
+        # Send credentials
+        send \"$FULL_CRED\r\"
+        
+        # For GUI apps, we need to keep the process alive
+        # For CLI apps, wait for completion
+        expect {
+            eof { 
+                catch wait result
+                exit [lindex \$result 3]
+            }
+            timeout {
+                # Command is still running (likely a GUI app)
+                sleep 2
+                expect eof
+            }
+        }
+    "
+fi
+
+EXIT_CODE=$?
+
+# Clear sensitive data
+unset PASSWORD
+unset OTP
+unset FULL_CRED
+
+if [ $EXIT_CODE -ne 0 ]; then
+    echo "Error: Command failed with exit code $EXIT_CODE"
+    echo ""
+    echo "Troubleshooting:"
+    echo "  1. Test manually: su - $TARGET_USER"
+    echo "  2. Run with debug: DEBUG=1 ./run-as-admin"
+    echo "  3. Check logs: sudo journalctl -t su -n 20"
+    exit $EXIT_CODE
+fi

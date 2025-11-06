@@ -1,0 +1,20 @@
+#!/bin/bash
+# Wrapper to set up environment for GUI apps with Kerberos
+
+# Find the actual Kerberos ticket cache for current user
+KRB5CC_FILE=$(ls -t /tmp/krb5cc_$(id -u)* 2>/dev/null | head -1)
+
+# Create environment setup
+export KRB5CCNAME="FILE:$KRB5CC_FILE"
+export DISPLAY="${DISPLAY:-:0}"
+export XDG_RUNTIME_DIR="/tmp/runtime-$(id -u)"
+mkdir -p "$XDG_RUNTIME_DIR" 2>/dev/null
+chmod 700 "$XDG_RUNTIME_DIR" 2>/dev/null
+
+# Debug: write to a temp file to verify it's being called
+echo "gui-krb5-env called at $(date)" >> /tmp/gui-krb5-env-debug.log
+echo "  KRB5CCNAME=$KRB5CCNAME" >> /tmp/gui-krb5-env-debug.log
+echo "  Command: $@" >> /tmp/gui-krb5-env-debug.log
+
+# Execute the actual command with environment preserved
+exec "$@"

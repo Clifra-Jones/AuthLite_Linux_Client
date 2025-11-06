@@ -1,0 +1,154 @@
+#!/bin/bash
+# run-as-admin-gui - GUI wrapper for MFA authentication V16
+
+# Check for dependencies
+if ! command -v zenity &> /dev/null; then
+    zenity --error --text="Error: zenity is not installed"
+    exit 1
+fi
+
+if ! command -v expect &> /dev/null; then
+    zenity --error --text="Error: expect is not installed"
+    exit 1
+fi
+
+# Get username
+USERNAME=$(zenity --entry \
+    --title="Run as Admin" \
+    --text="Username:" \
+    --width=300)
+
+[ -z "$USERNAME" ] && exit 1
+
+# Get the UID of the target user
+TARGET_UID=$(id -u "$USERNAME" 2>/dev/null)
+if [ -z "$TARGET_UID" ]; then
+    zenity --error --text="User $USERNAME not found"
+    exit 1
+fi
+
+# Get password
+PASSWORD=$(zenity --password \
+    --title="Run as Admin")
+
+[ -z "$PASSWORD" ] && exit 1
+
+# Get OTP
+OTP=$(zenity --entry \
+    --title="Run as Admin" \
+    --text="Enter OTP Code:" \
+    --width=300)
+
+[ -z "$OTP" ] && exit 1
+
+# Validate OTP is 6 digits
+if ! [[ "$OTP" =~ ^[0-9]{6}$ ]]; then
+    zenity --error --text="OTP must be exactly 6 digits"
+    exit 1
+fi
+
+# Get command - use command-line arguments if provided, otherwise prompt
+if [ $# -gt 0 ]; then
+    # Command passed as arguments
+    COMMAND="$*"
+else
+    # Prompt for command with bash as default
+    COMMAND=$(zenity --entry \
+        --title="Run as Admin" \
+        --text="Command to run:" \
+        --entry-text="bash" \
+        --width=400)
+fi
+
+# Strip any whitespace and handle cancellation
+COMMAND=$(echo "$COMMAND" | xargs)
+
+# Check if cancelled or empty
+[ -z "$COMMAND" ] && exit 1
+
+# Check if command is a shell - treat as interactive shell request
+if [[ "$COMMAND" =~ ^(bash|sh|zsh|fish)$ ]]; then
+    COMMAND=""
+fi
+
+# Combine credentials
+FULL_CRED="${PASSWORD}-${OTP}"
+
+# For GUI apps, we need to preserve DISPLAY and XAUTHORITY
+DISPLAY_VAR="${DISPLAY}"
+XAUTH_VAR="${XAUTHORITY:-$HOME/.Xauthority}"
+DBUS_VAR="${DBUS_SESSION_BUS_ADDRESS}"
+KRB5_VAR="${KRB5CCNAME}"
+KRB5_VAR="FILE:/tmp/krb5cc_${TARGET_UID}"
+
+# Run the command using expect
+if [ -z "$COMMAND" ]; then
+    # Interactive shell in a new terminal
+    # Create temporary expect script to avoid quoting issues
+    EXPECT_SCRIPT=$(mktemp)
+    cat > "$EXPECT_SCRIPT" << EOF
+set timeout 30
+spawn su - $USERNAME
+expect "Password:"
+send "$FULL_CRED\r"
+interact
+EOF
+    
+    # Launch terminal with expect script
+    gnome-terminal -- bash -c "expect '$EXPECT_SCRIPT'; rm '$EXPECT_SCRIPT'; exec bash"
+    
+else
+    # Run specific command
+    # GUI commands need DISPLAY and X authorization
+    # Grant X access to other local users temporarily
+    xhost +local: >/dev/null 2>&1
+    
+    EXPECT_SCRIPT=$(mktemp)
+    cat > "$EXPECT_SCRIPT" << EOF
+set timeout 30
+# spawn su - $USERNAME -c "env DISPLAY=$DISPLAY_VAR XAUTHORITY=$XAUTH_VAR DBUS_SESSION_BUS_ADDRESS=$DBUS_VAR \"$COMMAND\""
+# spawn su - $USERNAME -c "env DISPLAY=$DISPLAY_VAR XAUTHORITY=$XAUTH_VAR DBUS_SESSION_BUS_ADDRESS=$DBUS_VAR KRB5CCNAME=$KRB5_VAR \"$COMMAND\""
+# spawn su - $USERNAME -c "env DISPLAY=$DISPLAY_VAR XAUTHORITY=$XAUTH_VAR DBUS_SESSION_BUS_ADDRESS=$DBUS_VAR KRB5CCNAME=$KRB5_VAR \"$COMMAND\""
+spawn su - $USERNAME -c "/usr/local/bin/gui-krb5-env $COMMAND"
+
+expect "Password:"
+send "$FULL_CRED\r"
+
+# Wait for authentication and command spawn
+expect {
+    eof { 
+        catch wait result
+        exit [lindex \$result 3]
+    }
+    timeout {
+        # Command forked/detached (normal for GUI apps)
+        exit 0
+    }
+}
+EOF
+    
+    # Run in a terminal that auto-closes
+    # Use --hide-menubar and --geometry to make it less intrusive
+	setsid gnome-terminal --hide-menubar --geometry=80x10 -- bash -c "
+		expect '$EXPECT_SCRIPT'
+		EXIT_CODE=\$?
+		rm '$EXPECT_SCRIPT'
+		
+		if [ \$EXIT_CODE -ne 0 ]; then
+		    echo 'Authentication or command failed.'
+		    echo 'Press Enter to close this window.'
+		    read
+		else
+		    echo 'Command launched successfully.'
+		    sleep 2
+		fi
+		exit \$EXIT_CODE
+	"
+fi
+
+# Clear sensitive data
+unset PASSWORD
+unset OTP
+unset FULL_CRED
+
+exit 0
